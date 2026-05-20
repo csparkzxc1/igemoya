@@ -1,29 +1,30 @@
 // Usage:
-//   ANTHROPIC_API_KEY=... npx tsx poc/vision.ts <image-path>
+//   GEMINI_API_KEY=... npm run vision -- <image-path>
 //
-// 이미지 한 장 → 한국어 일반명사 1개. 토큰 사용량과 비용을 JSON으로 출력한다.
+// 이미지 한 장 → 한국어 일반명사 1개. 토큰 사용량과 (paid-tier 환산) 비용을 JSON으로 출력한다.
+// Gemini 2.5 Flash 무료 티어 사용 (하루 1500회). cost.totalUsd는 paid-tier 환산 참고값.
 
-import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 
-const MODEL = "claude-haiku-4-5";
+const MODEL = "gemini-2.5-flash";
 
-// Claude Haiku 4.5 pricing (USD per 1M tokens). 변경 시 docs.claude.com 확인.
+// Gemini 2.5 Flash paid-tier 환산 (USD per 1M tokens).
+// 무료 티어 한도 내에서는 실제 0원. 변경 시 ai.google.dev/pricing 확인.
 const PRICING = {
-  inputPerM: 1.0,
-  outputPerM: 5.0,
+  inputPerM: 0.3,
+  outputPerM: 2.5,
 };
 
-const MEDIA_TYPES: Record<
-  string,
-  "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-> = {
+const MEDIA_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".gif": "image/gif",
   ".webp": "image/webp",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
 };
 
 const SYSTEM = [
@@ -41,17 +42,23 @@ const SYSTEM = [
 async function main() {
   const imagePath = process.argv[2];
   if (!imagePath) {
-    console.error(
-      "Usage: ANTHROPIC_API_KEY=... npx tsx poc/vision.ts <image-path>",
-    );
+    console.error("Usage: GEMINI_API_KEY=... npm run vision -- <image-path>");
     process.exit(1);
   }
 
   const ext = extname(imagePath).toLowerCase();
-  const mediaType = MEDIA_TYPES[ext];
-  if (!mediaType) {
+  const mimeType = MEDIA_TYPES[ext];
+  if (!mimeType) {
     console.error(
       `Unsupported extension: ${ext}. Supported: ${Object.keys(MEDIA_TYPES).join(", ")}`,
+    );
+    process.exit(1);
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  if (!apiKey) {
+    console.error(
+      "Set GEMINI_API_KEY. Get one at https://aistudio.google.com/apikey",
     );
     process.exit(1);
   }
@@ -59,57 +66,56 @@ async function main() {
   const bytes = await readFile(imagePath);
   const base64 = bytes.toString("base64");
 
-  const client = new Anthropic();
+  const ai = new GoogleGenAI({ apiKey });
 
   const start = Date.now();
-  const response = await client.messages.create({
+  const response = await ai.models.generateContent({
     model: MODEL,
-    max_tokens: 32,
-    system: SYSTEM,
-    messages: [
+    contents: [
       {
         role: "user",
-        content: [
-          {
-            type: "image",
-            source: { type: "base64", media_type: mediaType, data: base64 },
-          },
-          { type: "text", text: "이게 뭐야?" },
+        parts: [
+          { inlineData: { mimeType, data: base64 } },
+          { text: "이게 뭐야?" },
         ],
       },
     ],
+    config: {
+      systemInstruction: SYSTEM,
+      maxOutputTokens: 32,
+      // 한 단어 출력에 reasoning 불필요. 토큰/지연시간 절약.
+      thinkingConfig: { thinkingBudget: 0 },
+    },
   });
   const latencyMs = Date.now() - start;
 
-  let word = "";
-  for (const block of response.content) {
-    if (block.type === "text") {
-      word = block.text.trim();
-      break;
-    }
-  }
+  const word = (response.text ?? "").trim();
 
-  const usage = response.usage;
-  const inputCost = (usage.input_tokens / 1_000_000) * PRICING.inputPerM;
-  const outputCost = (usage.output_tokens / 1_000_000) * PRICING.outputPerM;
+  const usage = response.usageMetadata ?? {};
+  const inputTokens = usage.promptTokenCount ?? 0;
+  const outputTokens = usage.candidatesTokenCount ?? 0;
+  const thoughtTokens = usage.thoughtsTokenCount ?? 0;
+  const inputCost = (inputTokens / 1_000_000) * PRICING.inputPerM;
+  const outputCost = ((outputTokens + thoughtTokens) / 1_000_000) * PRICING.outputPerM;
 
   const report = {
     word,
     imagePath,
     imageBytes: bytes.length,
     latencyMs,
-    model: response.model,
-    stopReason: response.stop_reason,
+    model: response.modelVersion ?? MODEL,
+    finishReason: response.candidates?.[0]?.finishReason,
     usage: {
-      inputTokens: usage.input_tokens,
-      outputTokens: usage.output_tokens,
-      cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-      cacheCreationTokens: usage.cache_creation_input_tokens ?? 0,
+      inputTokens,
+      outputTokens,
+      thoughtTokens,
+      totalTokens: usage.totalTokenCount ?? 0,
     },
     cost: {
+      // 무료 티어에서는 실제 0원. paid-tier 환산 참고값.
       inputUsd: +inputCost.toFixed(6),
       outputUsd: +outputCost.toFixed(6),
-      totalUsd: +(inputCost + outputCost).toFixed(6),
+      totalUsdIfPaid: +(inputCost + outputCost).toFixed(6),
     },
   };
 
